@@ -139,3 +139,60 @@ $ PYTHON=/tmp/venvtest/bin/python bash scripts/selftest.sh   # 退出码 0
    超大批量受 `NV12_MAX_BATCH_BYTES`（默认 256 MiB 输出）保护。
 5. 未做 git commit/push（用户未要求）；如需提交，提交信息将按要求附带
    `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+
+## 6. 回放 multipart 拒收问题修复记录（2026-12-09）
+
+**现象**：回放质检相机 NV12 留档包时，Y/UV 平面齐全，`POST /v1/nv12/batch-crops`
+仍对两类报文返回 400 `BAD_MULTIPART`：
+
+- 报文带 MIME 前言（首个 `--boundary` 之前有归档/前言文本）；
+- 首条或部件间分隔行 `--boundary` 末尾带空格/制表符（transport padding）。
+
+根因：旧链路 `app/main.py::_parse_multipart` 使用 Starlette `request.form()`
+（python-multipart 0.0.20）。其 `MultipartParser` 在 `START` 状态只跳过裸
+CR/LF，随后要求首字节即 `--<boundary>`，前言首字符即触发
+`Expected boundary character ...`；匹配完 `--<boundary>` 后下一字符必须是
+CR 或 `-`，尾随空格/制表符触发 `Did not find CR at end of boundary`。
+
+**修复**：新增 `app/multipart.py`（纯标准库、框架无关）：
+
+- `MultipartDecoder` 增量状态机 + `StreamingMarkerFinder` 有界标记扫描；
+  内容扫描标记为 `LF "--" <boundary>`，CRLF 前言 CR 在匹配点按行结束约定
+  精确剔除（CRLF 才剔除，裸 LF 下平面末字节 CR 原样保留）；
+- 跳过首个边界前的任意 MIME 前言；分隔行后缀状态机容忍 `--` 关闭标记、
+  空格/制表符 OWS、CRLF/裸 LF 及关闭行末尾缺 CRLF；
+- 任意分块（切点可在标记/CRLF/boundary/`--`/OWS/头部任意位置），状态跨
+  `feed()` 保持；只保留至多 `len(marker)-1` 字节重叠，分隔识别峰值内存
+  O(boundary)，不随平面长度增长；仅匹配到分隔符前缀的字节在匹配失败/
+  流结束时逐字节放出；
+- `app/main.py` 改用 `extract_boundary` + `parse_multipart_chunks(request.stream())`，
+  部件按 `name`/`filename` 解析的既有约定（`meta`、`<fid>.y/.uv`、
+  `y_<fid>/uv_<fid>`、`y_part/uv_part`）与全部错误码（MISSING_META /
+  BAD_META_JSON / MISSING_PLANE_PART / PLANE_LENGTH_MISMATCH 等）不变；
+  平面缺失或长度不符仍由 `service.py` 在原生调用前整批 400、无张量。
+
+**验证**（`/tmp/venv`，钉版本依赖与 requirements-dev 一致；g++ 12 重新
+`make lib bench-bin`）：
+
+- 新增 `tests/test_multipart_robust.py` 12 用例；全量 `pytest tests`
+  **26 passed**（原 14 + 新 12）；
+- 独立穷举脚本：标准/前言/尾随空格制表符/混合 OWS/裸 LF/逐行不同填充，
+  对 1..1 MiB 分块与 300 组随机切点，含嵌入全部严格分隔符前缀的
+  4096/2048 字节对抗平面，解出平面与原始字节逐字节相等；3 MB 平面
+  37 字节分块精确；10 MB 流 1 字节喂入时扫描重叠恒 ≤ 24 B；
+- 端到端（裸 ASGI 可控 receive 分块 + 真实 uvicorn TCP 1–3/≤97 字节
+  写 + HTTP `Transfer-Encoding: chunked`）：所有加固 multipart 变体
+  返回的 `tensor_b64` 与同批 JSON 请求**逐字节相同**（合成 2 窗批与
+  全夹具 4 帧 15 窗 9,031,680 B 张量均一致），`workpiece_ids` 顺序正确；
+  缺 UV 片 → 400 `MISSING_PLANE_PART`；Y 少 1 字节 → 400
+  `PLANE_LENGTH_MISMATCH(expected 4096 actual 4095)`；UV 长度错 →
+  400；畸形报文 → 400 `BAD_MULTIPART`；响应均无 `tensor_b64`；
+- `bash scripts/selftest.sh` 全流程通过：原生基准 parity
+  2,257,920/2,257,920、0 位级差异，融合临时峰值 0 B；26 pytest 全绿；
+  真实 uvicorn + `examples/call_api.py` PASS；`examples/curl_example.sh`
+  对运行中服务 200。
+- Docker：本沙箱仍无 docker 守护进程/CLI（`/var/run/docker.sock`
+  不存在），未实际 `docker compose up`；本次改动仅新增纯标准库模块并由
+  既有 `COPY app/ ./app/` 自动入镜，Dockerfile/compose/requirements 未改，
+  运行时依赖版本已用同一钉版本集合等价验证；有 Docker 环境执行
+  `docker compose up --build api` 即可复核。

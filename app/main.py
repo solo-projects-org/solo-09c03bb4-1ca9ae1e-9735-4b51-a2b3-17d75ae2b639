@@ -29,6 +29,11 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from . import __version__
+from .multipart import (
+    MultipartParseError,
+    extract_boundary,
+    parse_multipart_chunks,
+)
 from .native import load_library
 from .schemas import BatchRequest, BatchResponse, CropIn, FrameIn
 from .service import BatchRejected, process_batch
@@ -90,32 +95,53 @@ def root() -> dict[str, Any]:
     }
 
 
+async def _request_chunk_stream(request: Request):
+    """Yield raw request body chunks exactly as received (any chunking)."""
+    async for chunk in request.stream():
+        if chunk:
+            yield chunk
+
+
 async def _parse_multipart(request: Request) -> BatchRequest:
+    # Custom streaming parser instead of request.form(): the archival replay
+    # traffic may contain a MIME preamble and spaces/tabs after delimiter
+    # lines, and the body may be split into arbitrary chunks.  The parser is
+    # incremental with a bounded delimiter-scan overlap, so none of those
+    # cases (nor plane bytes that only match a delimiter prefix) corrupt the
+    # exact plane payloads.
+    content_type = request.headers.get("content-type", "")
     try:
-        form = await request.form()
-    except Exception as exc:  # python-multipart missing or malformed
+        boundary = extract_boundary(content_type)
+        parts = await parse_multipart_chunks(
+            boundary, _request_chunk_stream(request)
+        )
+    except MultipartParseError as exc:
+        raise BatchRejected("BAD_MULTIPART", f"multipart 解析失败: {exc}",
+                            status_code=400) from exc
+    except BatchRejected:
+        raise
+    except Exception as exc:  # pragma: no cover - transport / unexpected
         raise BatchRejected("BAD_MULTIPART", f"multipart 解析失败: {exc}",
                             status_code=400) from exc
 
-    meta_raw = form.get("meta")
-    if meta_raw is None:
+    meta_part = next((p for p in parts if p.name == "meta"), None)
+    if meta_part is None:
         raise BatchRejected(
             "MISSING_META",
             "multipart 请求必须包含名为 meta 的 JSON 字段（帧元数据 + 裁窗列表）",
         )
     try:
-        meta = json.loads(meta_raw)
-    except (TypeError, json.JSONDecodeError) as exc:
+        meta = json.loads(meta_part.payload.decode("utf-8"))
+    except (UnicodeDecodeError, TypeError, json.JSONDecodeError) as exc:
         raise BatchRejected("BAD_META_JSON", f"meta 不是合法 JSON: {exc}") from exc
 
     uploads: dict[str, Any] = {}
     by_filename: dict[str, Any] = {}
-    for key, value in form.multi_items():
-        # UploadFile has a .read() coroutine; plain strings are meta fields.
-        if hasattr(value, "read") and hasattr(value, "filename"):
-            uploads[key] = value
-            if getattr(value, "filename", None):
-                by_filename[value.filename] = value
+    for part in parts:
+        if part.name is not None:
+            uploads[part.name] = part
+        if part.filename:
+            by_filename[part.filename] = part
 
     frames: list[FrameIn] = []
     for mf in meta.get("frames", []):
@@ -144,8 +170,8 @@ async def _parse_multipart(request: Request) -> BatchRequest:
                 {"frame_id": fid},
             )
 
-        y_bytes = await y_up.read()
-        uv_bytes = await uv_up.read()
+        y_bytes = y_up.payload
+        uv_bytes = uv_up.payload
         try:
             frames.append(FrameIn(
                 frame_id=str(fid),

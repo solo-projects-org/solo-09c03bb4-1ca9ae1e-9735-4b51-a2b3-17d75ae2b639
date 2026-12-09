@@ -17,6 +17,8 @@ NV12 → RGB、BT.601 有限范围转色、归一化，输出 **float32 / RGB �
 ```
 app/                 FastAPI 服务
   main.py            路由 / JSON+multipart 分发 / 错误处理 / 健康检查
+  multipart.py       自研有界流式 multipart 解析器（MIME 前言 / 分隔行尾随
+                     空格制表符 / 任意分块 / 分隔符前缀字节原样保留）
   schemas.py         请求/响应模型（base64 字符串与原始字节都接受）
   service.py         整批校验、帧号/平面长度核对、编排与计时
   native.py          ctypes 绑定 + C ABI 结构
@@ -166,6 +168,29 @@ t = t.reshape(resp["tensor_shape"])          # [N,3,H,W], RGB, 值在 [0,1]
 `<frame_id>.y` / `<frame_id>.uv`（也支持字段名 `y_<frame_id>` / `uv_<frame_id>`，
 或在 meta 帧对象里用 `y_part`/`uv_part` 指定字段名）。
 
+multipart 由 `app/multipart.py` 的**自研增量状态机**直接从 ASGI 字节流解析
+（不再依赖 `request.form()`），针对留档回放报文做了加固：
+
+- **接受 MIME 前言**：首个 `--boundary` 分隔行之前的任意前言文本（如
+  `This is a multi-part message in MIME format.`、相机归档头）直接跳过；
+- **容忍分隔行尾随空白**：首条与部件间/结束分隔行 `--boundary` 之后、
+  行结束符之前的空格/制表符（RFC 2046 transport padding）一律接受，
+  CRLF 与裸 LF 行结束均可；结束标记 `--boundary--` 同样容忍尾随空白与
+  缺失末尾 CRLF；
+- **任意分块**：分块可切在标记、CRLF、boundary、`--` 结束符、OWS 或
+  头部行的任意位置（TestClient/ASGI 1 字节块、真实 TCP 小段写入、
+  HTTP `Transfer-Encoding: chunked` 均已验证）；
+- **前缀字节原样保留**：平面中只匹配到分隔符前缀（含跨块的前缀）的字节
+  会先留在有界重叠窗内，匹配失败后逐字节放出，平面内容与上传字节
+  完全一致；
+- **分隔识别内存有界**：扫描器只保留至多 `len(marker)-1` 字节的重叠
+  （O(boundary)，几十个字节），识别分隔行新增的峰值内存不随平面长度
+  增长；平面本身按请求需要累积（随后交 ctypes 内核）。
+
+multipart 解出的平面与同批 JSON（base64）走完全相同的校验与 C++ 路径，
+因此返回张量与同批 JSON 请求**逐字节一致**，`workpiece_ids` 严格按
+`crops` 请求顺序。
+
 **错误响应**（整批拒绝，`HTTP 400`，结构统一）：
 
 ```json
@@ -225,11 +250,18 @@ Pydantic 结构错误返回标准 422。
 
 ## 测试
 
-`tests/`（14 个用例）覆盖：健康检查；夹具全量 15 窗的形状/顺序/值域/与 NumPy 参考
+`tests/`（26 个用例）覆盖：健康检查；夹具全量 15 窗的形状/顺序/值域/与 NumPy 参考
 逐值一致/越界精确零；请求逆序时张量行随请求重排且位级一致；全部整批拒绝场景
 （帧号缺失、Y/UV 长度不符、奇数宽高、裁窗不等大、帧号重复、空 crops、错误 Content-Type）；
-带填充垃圾字节的小帧 + 奇数起点 + 全越界窗的手工语义核对；multipart 上传；
-基准二进制自身的报告契约（PASS、0 差异、内存数字）。
+带填充垃圾字节的小帧 + 奇数起点 + 全越界窗的手工语义核对；httpx 标准 multipart 上传；
+基准二进制自身的报告契约（PASS、0 差异、内存数字）；
+以及 `tests/test_multipart_robust.py`（12 个用例）专测本次回放加固：
+MIME 前言、首条/部件间/结束分隔行尾随空格制表符、1 字节到 1 MiB 的各种分块与
+300 组随机切点、平面内嵌分隔符严格前缀的逐字节保留、扫描器重叠窗有界
+（不随平面长度增长）、CR 作为平面末字节的两种行结束约定、字段名/`y_part`
+解析、multipart 缺片/长度不符整批 400 且无张量、畸形报文 `BAD_MULTIPART`，
+并断言所有加固 multipart 变体的张量与同批 JSON `tensor_b64` 逐字节相同、
+工件号顺序一致。
 
 ```bash
 pip install -r requirements-dev.txt
